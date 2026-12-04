@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Mix a physical microphone and desktop playback into a virtual microphone.
+# Run as the desktop user, never with sudo.
+set -Eeuo pipefail
+# Keep pactl output labels stable for route verification.
+export LC_ALL=C
+
+usage() {
+  cat <<'EOF'
+Virtual Mic Mixer - PulseAudio virtual microphone
+
+Usage:
+  virtual-mic-mixer [--mic SOURCE] [--speaker SINK]
+  virtual-mic-mixer --list
+  virtual-mic-mixer --status
+  virtual-mic-mixer --cleanup
+
+--mic SOURCE    Physical microphone (default: current default microphone)
+--speaker SINK  Physical playback device to capture (default: current output)
+--list          List available sources and sinks
+--status        Show audio routing and modules
+--cleanup       Remove only Virtual Mic Mixer modules
+--help          Show this help
+
+Run as your desktop user. Do not use sudo.
+EOF
+}
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+mic=''
+speaker=''
+action='setup'
+while (($#)); do
+  case "$1" in
+    --mic|--speaker)
+      (($# >= 2)) || die "Missing value for $1."
+      if [[ "$1" == --mic ]]; then mic="$2"; else speaker="$2"; fi
+      shift 2
+      ;;
+    --status) action='status'; shift ;;
+    --list) action='list'; shift ;;
+    --cleanup) action='cleanup'; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "Unknown option: $1" ;;
+  esac
+done
+
+command -v pactl >/dev/null 2>&1 || die 'pactl is required (install pulseaudio-utils).'
+server_info="$(pactl info)" || die 'Cannot connect to the audio server.'
+if [[ "$server_info" == *PipeWire* ]]; then
+  die 'PipeWire is not supported by this release. Native PulseAudio is required.'
+fi
+
+show_status() {
+  printf '\n== Modules ==\n'
+  pactl list short modules
+  printf '\n== Sinks ==\n'
+  pactl list short sinks
+  printf '\n== Sources ==\n'
+  pactl list short sources
+  printf '\n== Playback streams ==\n'
+  pactl list short sink-inputs
+  printf '\n== Recording streams ==\n'
+  pactl list short source-outputs
+}
+
+# Only remove modules owned by this setup (matched by their private names).
+# Dependency order: remap source / loopbacks first, null sinks last.
+cleanup_managed() {
+  local id name args failed=0
+  local modules
+  modules="$(pactl list short modules)" || return 1
+  local -a remaps=() loopbacks=() nulls=()
+  while IFS=$'\t' read -r id name args _; do
+    case "$name" in
+      module-remap-source)
+        [[ " $args " == *' source_name=vmm_mic '* ]] && remaps+=("$id")
+        ;;
+      module-loopback)
+        if [[ " $args " == *' sink=vmm_mix '* ]]; then
+          loopbacks+=("$id")
+        fi
+        ;;
+      module-null-sink)
+        if [[ " $args " == *' sink_name=vmm_mix '* ]]; then
+          nulls+=("$id")
+        fi
+        ;;
+    esac
+  done <<< "$modules"
+
+  for id in "${remaps[@]}" "${loopbacks[@]}"; do
+    if ! pactl unload-module "$id"; then
+      printf 'Warning: could not unload module %s.\n' "$id" >&2
+      failed=1
+    fi
+  done
+  # Never remove a sink while a managed loopback may still be attached.
+  ((failed == 0)) || return 1
+  for id in "${nulls[@]}"; do
+    if ! pactl unload-module "$id"; then
+      printf 'Warning: could not unload module %s.\n' "$id" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+if [[ "$action" == 'list' ]]; then
+  printf 'Sources:\n'; pactl list short sources
+  printf '\nSinks:\n'; pactl list short sinks
+  exit 0
+fi
+if [[ "$action" == 'status' ]]; then show_status; exit 0; fi
+if [[ "$action" == 'cleanup' ]]; then
+  cleanup_managed || die 'Could not fully remove the virtual audio routes.'
+  printf 'Virtual Mic Mixer routes removed.\n'
+  exit 0
+fi
+
+mapfile -t all_inputs < <(pactl list short sources | awk -F '\t' '$2 ~ /^(alsa_input\.|bluez_input\.)/ {print $2}')
+mapfile -t all_outputs < <(pactl list short sinks | awk -F '\t' '$2 ~ /^(alsa_output\.|bluez_output\.)/ {print $2}')
+((${#all_inputs[@]})) || die 'No supported physical microphone found.'
+((${#all_outputs[@]})) || die 'No supported physical playback device found.'
+
+contains() {
+  local target="$1" entry
+  shift
+  for entry in "$@"; do [[ "$entry" == "$target" ]] && return 0; done
+  return 1
+}
+
+choose_from() {
+  local title="$1"; shift
+  local -a choices=("$@")
+  local i n
+  [[ -t 0 ]] || die "$title Multiple devices available; specify --mic or --speaker."
+  printf '\n%s\n' "$title" >&2
+  for i in "${!choices[@]}"; do printf '  %d) %s\n' "$((i+1))" "${choices[i]}" >&2; done
+  while true; do
+    read -r -p 'Enter a number: ' n || die 'Selection cancelled.'
+    if [[ "$n" =~ ^[1-9][0-9]{0,5}$ ]] && ((n <= ${#choices[@]})); then
+      printf '%s\n' "${choices[n-1]}"
+      return 0
+    fi
+    printf 'Invalid selection.\n' >&2
+  done
+}
+
+if [[ -z "$mic" ]]; then
+  default_input="$(pactl get-default-source)"
+  if contains "$default_input" "${all_inputs[@]}"; then
+    mic="$default_input"
+  elif ((${#all_inputs[@]} == 1)); then
+    mic="${all_inputs[0]}"
+  else
+    mic="$(choose_from 'Select a physical microphone:' "${all_inputs[@]}")"
+  fi
+fi
+contains "$mic" "${all_inputs[@]}" || die "Microphone not found: $mic"
+
+if [[ -z "$speaker" ]]; then
+  default_output="$(pactl get-default-sink)"
+  if contains "$default_output" "${all_outputs[@]}"; then
+    speaker="$default_output"
+  elif ((${#all_outputs[@]} == 1)); then
+    speaker="${all_outputs[0]}"
+  else
+    speaker="$(choose_from 'Select a physical playback device:' "${all_outputs[@]}")"
+  fi
+fi
+contains "$speaker" "${all_outputs[@]}" || die "Playback device not found: $speaker"
+desktop_monitor="${speaker}.monitor"
+if ! pactl list short sources | awk -F '\t' -v wanted="$desktop_monitor" '$2 == wanted {found = 1} END {exit !found}'; then
+  die "Playback monitor not found: $desktop_monitor"
+fi
+
+printf 'Microphone: %s\n' "$mic"
+printf 'Playback to capture: %s\n' "$speaker"
+
+# Preserve existing defaults when they are not our own virtual devices.
+# If our virtual device was made the default, return to the selected hardware.
+original_sink="$(pactl get-default-sink)"
+original_source="$(pactl get-default-source)"
+[[ "$original_sink" != vmm_mix ]] || original_sink="$speaker"
+case "$original_source" in vmm_mic|vmm_mix.monitor) original_source="$mic" ;; esac
+cleanup_managed || die 'Could not remove previous mixer modules.'
+# Refuse collisions with existing devices not removed by cleanup.
+if pactl list short sinks | awk -F '\t' '$2 == "vmm_mix" {found=1} END {exit !found}'; then
+  die 'Reserved sink name vmm_mix already exists.'
+fi
+if pactl list short sources | awk -F '\t' '$2 == "vmm_mic" || $2 == "vmm_mix.monitor" {found=1} END {exit !found}'; then
+  die 'Reserved source name already exists.'
+fi
+restore_defaults() {
+  if [[ "$(pactl get-default-sink)" != "$original_sink" ]]; then pactl set-default-sink "$original_sink" || return 1; fi
+  if [[ "$(pactl get-default-source)" != "$original_source" ]]; then pactl set-default-source "$original_source" || return 1; fi
+}
+restore_defaults
+new_modules=()
+rollback() {
+  local status="$1" id
+  trap - EXIT
+  if ((status != 0)); then
+    printf '\nSetup failed; rolling back newly created modules.\n' >&2
+    for ((id=${#new_modules[@]}-1; id>=0; id--)); do
+      if ! pactl unload-module "${new_modules[id]}"; then
+        printf 'Warning: cannot unload module %s; run --cleanup.\n' "${new_modules[id]}" >&2
+        break
+      fi
+    done
+    restore_defaults || true
+  fi
+  exit "$status"
+}
+trap 'rollback "$?"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+load() {
+  local module_id
+  module_id="$(pactl load-module "$@")"
+  [[ "$module_id" =~ ^[0-9]+$ ]] || die "Invalid module ID: $module_id"
+  new_modules+=("$module_id")
+  last_module_id="$module_id"
+}
+
+# Match streams by their actual owner module, not by creation order.
+device_index() {
+  local kind="$1" name="$2"
+  pactl list short "$kind" | awk -F '\t' -v wanted="$name" '
+    $2 == wanted { print $1; found++ } END { if (found != 1) exit 1 }'
+}
+
+verify_route() {
+  local kind="$1" module_id="$2" field="$3" expected="$4" attempt streams
+  for attempt in 1 2 3 4 5; do
+    streams="$(pactl list "$kind")" || return 1
+    if awk -v owner="$module_id" -v field="$field:" -v expected="$expected" '
+      function finish() {
+        if (mod == owner) { count++; if (dev == expected) good++ }
+      }
+      /^(Sink Input|Source Output) #[0-9]+/ { finish(); mod=""; dev="" }
+      $1 == "Owner" && $2 == "Module:" { mod=$3 }
+      $1 == field { dev=$2 }
+      END { finish(); exit !(count == 1 && good == 1) }
+    ' <<< "$streams"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  printf 'Route verification failed: %s module=%s %s=%s\n' "$kind" "$module_id" "$field" "$expected" >&2
+  return 1
+}
+
+load module-null-sink sink_name=vmm_mix sink_properties=device.description=VirtualMicMixer_Bus
+mix_index="$(device_index sinks vmm_mix)"
+restore_defaults
+
+add_loopback() {
+  local source="$1" source_index module_id
+  source_index="$(device_index sources "$source")"
+  # Do not permit automatic fallback or manual moves to a physical speaker.
+  # In particular, unplugging the USB device must not redirect its stream.
+  load module-loopback "source=$source" sink=vmm_mix \
+    source_dont_move=true sink_dont_move=true latency_msec=80
+  module_id="$last_module_id"
+  verify_route source-outputs "$module_id" Source "$source_index"
+  verify_route sink-inputs "$module_id" Sink "$mix_index"
+  printf 'Verified route: %s -> vmm_mix (module=%s)\n' "$source" "$module_id"
+}
+
+add_loopback "$desktop_monitor"
+monitor_loopback="$last_module_id"
+add_loopback "$mic"
+mic_loopback="$last_module_id"
+
+load module-remap-source master=vmm_mix.monitor source_name=vmm_mic source_properties=device.description=Virtual_Mixed_Microphone
+remap_module="$last_module_id"
+pactl set-source-mute vmm_mic 0
+
+# Keep defaults physical and verify actual routes again after default changes.
+restore_defaults
+verify_route source-outputs "$monitor_loopback" Source "$(device_index sources "$desktop_monitor")"
+verify_route sink-inputs "$monitor_loopback" Sink "$mix_index"
+verify_route source-outputs "$mic_loopback" Source "$(device_index sources "$mic")"
+verify_route sink-inputs "$mic_loopback" Sink "$mix_index"
+verify_route source-outputs "$remap_module" Source "$(device_index sources vmm_mix.monitor)"
+trap - EXIT INT TERM
+
+printf '\nReady. Select Virtual_Mixed_Microphone as the input in your application.\n'
+printf 'Keep normal playback on your physical speakers or headphones.\n'
+printf 'Warning: the selected playback device is captured in full, including your application audio.\n'
+printf 'If a USB device is unplugged or changed, run --cleanup and set up again.\n'
+printf 'Inspect: virtual-mic-mixer --status | Remove: virtual-mic-mixer --cleanup\n'
